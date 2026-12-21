@@ -1,6 +1,7 @@
 numpy>=1.24
 pandas>=1.5
 scikit-learn>=1.1
+scipy>=1.8
 tsfel>=0.3.0
 shap>=0.45
 xgboost>=2.0

@@ -27,24 +27,30 @@ source .venv/bin/activate
 El barrido usa ventanas de 1 024, 4 096, 16 384, 65 536, 131 072, 262 144 y
 327 680 muestras y `fs = 937500 Hz`. Las 551 capturas del manifiesto tienen
 327 680 muestras; el código comprueba que cada ventana quepa en todas ellas.
-La ablación inicial ejecuta los tres selectores en secuencia, con las mismas
-tareas, ventanas y folds. Los resultados se guardan por separado en
-`selector_anova/`, `selector_chi2/` y `selector_mutual_info/`:
+La ablación ejecuta cuatro selectores con las mismas tareas, ventanas y folds:
+filtro de correlación de Pearson, ANOVA F, chi² e información mutua. Para
+correlación, la CV interna elige entre umbrales de 0,5 a 0,9; cada filtro se
+ajusta dentro del fold de entrenamiento. Los resultados se guardan en
+`selector_correlation/`, `selector_anova/`, `selector_chi2/` y
+`selector_mutual_info/`:
 
 ```bash
-./ejecutar.sh --selector all --skip-explainability
-python src/recalcular_importancias_ventanas_optimas.py
+./ejecutar.sh --selector all
+python src/recalcular_importancias_ventanas_optimas.py --selector all --all-windows
 python src/comparar_selectores.py
 python src/visualization/graficar_acuerdo_shap_permutation.py
 ```
 
-El argumento `--selector` también acepta `anova`, `chi2` o `mutual_info` para
-ejecutar un método individual; sin argumento conserva ANOVA como valor por
-defecto. El barrido reanuda automáticamente
-los pares fold/modelo ya guardados si se interrumpe; `--skip-explainability`
-separa la evaluación de modelos del cálculo más costoso de SHAP y permutation,
-que se recalculan después en las ventanas óptimas de ANOVA para generar el
-consenso de importancia entre modelos. El comparador actualiza las tablas
+El argumento `--selector` también acepta `correlation`, `anova`, `chi2` o
+`mutual_info` para ejecutar un método individual; sin argumento conserva ANOVA
+como valor por defecto. Los diagnósticos por ventana (matriz de correlación,
+pares con |r| ≥ 0,7, Shapiro–Wilk, asimetría y curtosis) se guardan en
+`Data/resultados/auditoria_caracteristicas/`; son descriptivos y no alteran la
+selección del modelo. El barrido reanuda automáticamente
+los pares fold/modelo ya guardados si se interrumpe. La explicabilidad puede
+calcularse durante el barrido o completarse después para selectores y ventanas
+con `recalcular_importancias_ventanas_optimas.py --selector all --all-windows`;
+el script omite los pares que ya tienen SHAP/permutation completos. El comparador actualiza las tablas
 completas del informe, identifica el mejor F1 observado por tarea y selector, y
 calcula estabilidad y solapamiento de las features seleccionadas.
 

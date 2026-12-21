@@ -11,7 +11,7 @@ from sklearn.base import clone
 from sklearn.model_selection import GridSearchCV
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import feature_pipeline as pipeline
+from entrenamiento import feature_pipeline as pipeline
 
 
 def main() -> None:

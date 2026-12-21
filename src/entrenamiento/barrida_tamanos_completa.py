@@ -17,10 +17,10 @@ from sklearn.model_selection import GridSearchCV
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
-import feature_pipeline as pipeline
+from entrenamiento import feature_pipeline as pipeline
 
 DEFAULT_WINDOWS = [1024, 4096, 16384, 65536, 131072, 262144, 327680]
-SELECTORS = ("anova", "chi2", "mutual_info")
+SELECTORS = pipeline.SELECTORS
 N_FOLDS = 5
 XGB_CANDIDATES = 8
 TOP_K_VALUES = [5, 10, 20, 30, 50]
@@ -38,7 +38,7 @@ def append_rows(path: Path, rows: list[dict]) -> None:
 
 
 def config_for(task: str, window: int, args, target: str | None = None) -> dict:
-    return {
+    config = {
         "analysis": task,
         "feature_selector": args.selector,
         "mutual_info_discrete_features": False,
@@ -64,6 +64,9 @@ def config_for(task: str, window: int, args, target: str | None = None) -> dict:
             pipeline.feature_cache_path(window, args.fs, args.windows_per_capture)
         ),
     }
+    if args.selector == "correlation":
+        config["correlation_thresholds"] = pipeline.CORRELATION_THRESHOLDS
+    return config
 
 
 def make_output_dir(task: str, window: int, args, target: str | None = None) -> Path:
@@ -87,10 +90,18 @@ def verify_or_write_config(out: Path, config: dict) -> None:
             for k, v in config.items()
         }
         if previous != current:
-            raise ValueError(
-                f"La configuración de {out} difiere de esta ejecución. "
-                "Archiva esa carpeta antes de volver a calcularla."
-            )
+            upgrade = previous.copy()
+            if (
+                upgrade.get("skip_explainability") == "True"
+                and current.get("skip_explainability") == "False"
+            ):
+                upgrade["skip_explainability"] = "False"
+            if upgrade != current:
+                raise ValueError(
+                    f"La configuración de {out} difiere de esta ejecución. "
+                    "Archiva esa carpeta antes de volver a calcularla."
+                )
+            pipeline.write_config_csv(path, config)
     else:
         pipeline.write_config_csv(path, config)
 
@@ -249,10 +260,11 @@ def run_task(
             predicted = search.predict(X.iloc[test_idx])
             fitted = search.best_estimator_
             variance_mask = fitted.named_steps["variance"].get_support()
-            selected_mask = fitted.named_steps["select"].get_support()
+            selector_step = fitted.named_steps["select"]
+            selected_mask = selector_step.get_support()
             post_variance_names = np.asarray(feature_names)[variance_mask]
             selected_names = post_variance_names[selected_mask]
-            selected_scores = fitted.named_steps["select"].scores_[selected_mask]
+            selected_scores = selector_step.scores_[selected_mask]
             selected_rows = [
                 {
                     "tarea": task_name,
@@ -401,6 +413,12 @@ def main() -> None:
             windows_per_capture=args.windows_per_capture,
             force_extraction=args.force_extraction,
         )
+        pipeline.write_feature_diagnostics(
+            frame,
+            window,
+            fs_hz=args.fs,
+            windows_per_capture=args.windows_per_capture,
+        )
         feature_names = pipeline.feature_columns(frame)
         X = frame[feature_names].replace([np.inf, -np.inf], np.nan)
         distance_labels = frame[pipeline.DISTANCE_COL].astype(str).to_numpy()
@@ -461,6 +479,8 @@ def main() -> None:
         "minimum_capture_samples": int(capture_sizes["muestras"].min()),
         "maximum_capture_samples": int(capture_sizes["muestras"].max()),
         "xgboost_search_candidates": XGB_CANDIDATES,
+        "correlation_thresholds": list(pipeline.CORRELATION_THRESHOLDS),
+        "feature_diagnostics": str(pipeline.FEATURE_AUDIT_DIR),
         "shap_method": "PermutationExplainer; predict_proba, or decision_function when unavailable",
         "sample_audit_csv": str(audit_path),
     }

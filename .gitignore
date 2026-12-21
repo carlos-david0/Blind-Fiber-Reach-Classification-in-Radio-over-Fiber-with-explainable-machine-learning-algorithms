@@ -61,9 +61,25 @@ Thumbs.db
 *.tmp
 *.bak
 
+# LaTeX (artefactos de compilación en paper/)
+*.aux
+*.bbl
+*.blg
+*.fdb_latexmk
+*.fls
+*.out
+*.synctex.gz
+*.toc
+*.lof
+*.lot
+paper/*.pdf
+
 # Legacy
 Archive/
 
-# Data
+# Data y resultados
 Base_de_datos/
-Data/
+results/
+
+# Latex
+paper/

@@ -5,4 +5,4 @@ cd "$(dirname "$0")"
 source .venv/bin/activate
 export PYTHONPATH=src
 
-python src/models/barrida_tamanos_completa.py "$@"
+python src/entrenamiento/barrida_tamanos_completa.py "$@"

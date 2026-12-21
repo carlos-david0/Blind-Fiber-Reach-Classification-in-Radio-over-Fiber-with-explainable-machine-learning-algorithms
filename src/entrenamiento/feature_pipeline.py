@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import tsfel
-from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.base import BaseEstimator, ClassifierMixin, TransformerMixin
 
 from sklearn.feature_selection import (
     SelectPercentile,
@@ -36,17 +36,22 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import LabelEncoder, MinMaxScaler, StandardScaler
 from sklearn.svm import SVC
 from sklearn.tree import DecisionTreeClassifier
+from sklearn.utils.validation import check_array, check_is_fitted
 from xgboost import XGBClassifier
+from scipy.stats import kurtosis, shapiro, skew
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DATA_ROOT = PROJECT_ROOT / "Data"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DATA_ROOT = PROJECT_ROOT / "Base_de_datos"
 MANIFEST = DATA_ROOT / "Dataset" / "manifest.csv"
-RESULTS_ROOT = DATA_ROOT / "resultados"
+RESULTS_ROOT = PROJECT_ROOT / "results"
 FEATURE_CACHE_DIR = RESULTS_ROOT / "ventanas"
+FEATURE_AUDIT_DIR = RESULTS_ROOT / "auditoria_caracteristicas"
 EXTRACTOR_VERSION = 1
 TSFEL_VERSION = version("tsfel")
 SEED = 2026
 DEFAULT_FS_HZ = 937_500.0
+CORRELATION_THRESHOLDS = (0.5, 0.6, 0.7, 0.8, 0.9)
+SELECTORS = ("correlation", "anova", "chi2", "mutual_info")
 
 SOURCE_COL = "fuente"
 DISTANCE_COL = "distancia_km"
@@ -68,6 +73,47 @@ FEATURE_LEVELS = ("statistical", "temporal", "spectral")
 OSNR_RE = re.compile(r"osnr([0-9]+(?:p[0-9]+)?)db", re.IGNORECASE)
 SNR_RE = re.compile(r"snr([0-9]+(?:p[0-9]+)?)db", re.IGNORECASE)
 _MUTUAL_INFO_CACHE: dict[bytes, np.ndarray] = {}
+
+
+class CorrelationFilter(BaseEstimator, TransformerMixin):
+    """Drop later columns in pairs whose absolute Pearson correlation is high."""
+
+    def __init__(self, threshold: float = 0.7):
+        self.threshold = threshold
+
+    def fit(self, X, y=None):
+        values = check_array(X, dtype=np.float64)
+        if not 0 < self.threshold <= 1:
+            raise ValueError("threshold debe estar en el intervalo (0, 1].")
+
+        self.n_features_in_ = values.shape[1]
+        correlations = pd.DataFrame(values).corr(method="pearson").abs().fillna(0.0).to_numpy()
+        support = np.ones(self.n_features_in_, dtype=bool)
+        for column in range(self.n_features_in_):
+            previous = np.flatnonzero(support[:column])
+            if previous.size and np.any(correlations[previous, column] >= self.threshold):
+                support[column] = False
+
+        self.support_ = support
+        correlations_no_self = correlations.copy()
+        np.fill_diagonal(correlations_no_self, 0.0)
+        denominator = max(self.n_features_in_ - 1, 1)
+        self.scores_ = -correlations_no_self.sum(axis=0) / denominator
+        return self
+
+    def transform(self, X):
+        check_is_fitted(self, "support_")
+        values = check_array(X, dtype=np.float64)
+        if values.shape[1] != self.n_features_in_:
+            raise ValueError(
+                f"Se esperaban {self.n_features_in_} características, "
+                f"se recibieron {values.shape[1]}."
+            )
+        return values[:, self.support_]
+
+    def get_support(self):
+        check_is_fitted(self, "support_")
+        return self.support_.copy()
 
 
 def _cached_mutual_info_classif(
@@ -231,6 +277,64 @@ def extract_dataset(
 
 def feature_columns(frame: pd.DataFrame) -> list[str]:
     return [column for column in frame.columns if column not in META_COLS]
+
+
+def write_feature_diagnostics(
+    frame: pd.DataFrame,
+    window_samples: int,
+    fs_hz: float = DEFAULT_FS_HZ,
+    windows_per_capture: int = 4,
+) -> None:
+    """Write exploratory correlation and normality diagnostics for each cache."""
+    names = feature_columns(frame)
+    values = frame[names].replace([np.inf, -np.inf], np.nan)
+    correlation = values.corr(method="pearson")
+    suffix = f"n{window_samples}_fs{int(fs_hz)}_wpc{windows_per_capture}"
+    FEATURE_AUDIT_DIR.mkdir(parents=True, exist_ok=True)
+    correlation.to_csv(FEATURE_AUDIT_DIR / f"correlacion_matriz_{suffix}.csv")
+
+    upper = np.triu(np.ones(correlation.shape, dtype=bool), k=1)
+    absolute = correlation.abs().to_numpy()
+    pair_rows = [
+        {
+            "feature_1": names[row],
+            "feature_2": names[column],
+            "pearson_r": float(correlation.iat[row, column]),
+            "abs_pearson_r": float(absolute[row, column]),
+        }
+        for row, column in zip(*np.where(upper & (absolute >= 0.7)))
+    ]
+    pd.DataFrame(
+        pair_rows,
+        columns=["feature_1", "feature_2", "pearson_r", "abs_pearson_r"],
+    ).to_csv(FEATURE_AUDIT_DIR / f"correlacion_pares_umbral_0p7_{suffix}.csv", index=False)
+
+    normality_rows = []
+    for name in names:
+        sample = values[name].dropna().to_numpy(dtype=float)
+        variable = sample.size > 0 and np.ptp(sample) > 0
+        statistic, p_value = (
+            shapiro(sample) if sample.size >= 3 and variable else (np.nan, np.nan)
+        )
+        normality_rows.append(
+            {
+                "feature": name,
+                "n": int(sample.size),
+                "media": float(np.mean(sample)) if sample.size else np.nan,
+                "desviacion_estandar": float(np.std(sample, ddof=1)) if sample.size > 1 else np.nan,
+                "asimetria": float(skew(sample, bias=False))
+                if sample.size > 2 and variable
+                else np.nan,
+                "curtosis_exceso": float(kurtosis(sample, fisher=True, bias=False))
+                if sample.size > 3 and variable
+                else np.nan,
+                "shapiro_w": float(statistic),
+                "shapiro_p": float(p_value),
+            }
+        )
+    pd.DataFrame(normality_rows).to_csv(
+        FEATURE_AUDIT_DIR / f"normalidad_shapiro_{suffix}.csv", index=False
+    )
 
 
 def write_config_csv(path: Path, config: dict) -> None:
@@ -430,8 +534,8 @@ def make_models(
         raise ValueError("percentile debe estar entre 1 y 100.")
     if task not in {"fuente", "distancia", "distancia_cross", "distancia_combinada"}:
         raise ValueError(f"Tarea de clasificación desconocida: {task}")
-    if selector not in {"anova", "chi2", "mutual_info"}:
-        raise ValueError("selector debe ser anova, chi2 o mutual_info.")
+    if selector not in SELECTORS:
+        raise ValueError(f"selector debe ser uno de {', '.join(SELECTORS)}.")
 
     score_functions = {
         "anova": f_classif,
@@ -466,19 +570,29 @@ def make_models(
         xgb_colsample = [0.85]
         xgb_reg_lambda = [1.0]
 
-    select_grid = {"select__percentile": [percentile]}
+    select_grid = (
+        {"select__threshold": list(CORRELATION_THRESHOLDS)}
+        if selector == "correlation"
+        else {"select__percentile": [percentile]}
+    )
 
     def pipeline(model, scale: bool = False) -> Pipeline:
         steps = [
             ("imputer", SimpleImputer(strategy="median")),
             ("variance", VarianceThreshold(threshold=1e-12)),
         ]
-        if selector == "chi2":
+        if selector == "correlation":
+            steps.append(("select", CorrelationFilter()))
+        elif selector == "chi2":
             # Chi² requires nonnegative values; scaling is fitted inside each CV fold.
             steps.append(("chi2_scale", MinMaxScaler()))
-        steps.append(
-            ("select", SelectPercentile(score_func=score_functions[selector], percentile=percentile))
-        )
+            steps.append(
+                ("select", SelectPercentile(score_func=score_functions[selector], percentile=percentile))
+            )
+        else:
+            steps.append(
+                ("select", SelectPercentile(score_func=score_functions[selector], percentile=percentile))
+            )
         if scale:
             steps.append(("scaler", StandardScaler()))
         steps.append(("model", model))

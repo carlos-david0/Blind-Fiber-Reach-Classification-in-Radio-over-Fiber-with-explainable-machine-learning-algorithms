@@ -34,6 +34,7 @@ MODEL_COLORS = {
     "MLP": "#dc2626",
 }
 SELECTOR_LABELS = {
+    "correlation": "Filtro de correlación",
     "anova": "ANOVA F",
     "chi2": "chi²",
     "mutual_info": "Información mutua",
@@ -560,7 +561,7 @@ def build_xgboost_task_window_figure(res_df: pd.DataFrame, selector: str = "anov
 
 def main() -> None:
     results = {}
-    for selector in ("anova", "chi2", "mutual_info"):
+    for selector in ("correlation", "anova", "chi2", "mutual_info"):
         rows = []
         for t_name, target, slug, label in TASKS:
             for w in WINDOWS:
