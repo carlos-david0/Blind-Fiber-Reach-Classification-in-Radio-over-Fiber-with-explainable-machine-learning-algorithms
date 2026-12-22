@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -10,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 from entrenamiento import feature_pipeline as pipeline
 
@@ -20,6 +21,15 @@ TASKS = [
     ("distancia_one_vs_all", "0"), ("distancia_one_vs_all", "2"),
     ("distancia_one_vs_all", "20"), ("distancia_one_vs_all", "40"),
 ]
+SOURCE_TASKS = {("clasificacion_fuente", None)}
+DISTANCE_TASKS = {
+    ("distancia_multiclase", None),
+    ("distancia_one_vs_all", "0"),
+    ("distancia_one_vs_all", "2"),
+    ("distancia_one_vs_all", "20"),
+    ("distancia_one_vs_all", "40"),
+}
+MODELS = ("XGBoost", "SVM", "DT", "MLP", "KNN")
 SELECTORS = pipeline.SELECTORS
 SELECTOR_LABELS = {
     "correlation": "Correlación",
@@ -47,8 +57,170 @@ def performance_report_block(performance: pd.DataFrame) -> str:
     )
 
 
+def export_separated_explainability(root: Path) -> None:
+    """Genera rankings de consenso y acuerdo SHAP–Permutation por separado para fuente y distancia."""
+    rank_records: list[dict] = []
+    agreement_records: list[dict] = []
+
+    for selector in SELECTORS:
+        for task, target in TASKS:
+            if (task, target) in SOURCE_TASKS:
+                group_name = "fuente"
+            elif (task, target) in DISTANCE_TASKS:
+                group_name = "distancia"
+            else:
+                continue
+            target_str = target or ""
+            task_key = f"{task}:{target_str}"
+            for model in MODELS:
+                candidate_rows = []
+                for window in WINDOWS:
+                    summary_path = output_dir(selector, task, target, window) / "resumen_modelos.csv"
+                    if not summary_path.is_file():
+                        continue
+                    summary = pd.read_csv(summary_path)
+                    match = summary[summary["modelo"] == model]
+                    if not match.empty:
+                        candidate_rows.append((float(match.iloc[0]["f1_macro_mean"]), window))
+                if not candidate_rows:
+                    continue
+                _, best_window = max(candidate_rows)
+                folder = output_dir(selector, task, target, best_window)
+
+                shap_path = folder / "shap_permutation_resumen.csv"
+                if shap_path.is_file():
+                    imp = pd.read_csv(shap_path)
+                    imp = imp[imp["modelo"] == model].copy()
+                    if not imp.empty:
+                        imp["rank_shap"] = imp["shap_mean_abs_mean"].rank(method="min", ascending=False)
+                        imp["rank_permutation"] = imp["permutation_f1_drop_mean"].rank(method="min", ascending=False)
+                        for row in imp.itertuples(index=False):
+                            rank_records.append({
+                                "grupo_tareas": group_name,
+                                "selector": selector,
+                                "tarea": task,
+                                "clase_objetivo_ova": target_str,
+                                "task_key": task_key,
+                                "modelo": model,
+                                "ventana_optima": best_window,
+                                "feature": row.feature,
+                                "shap_mean_abs_mean": float(row.shap_mean_abs_mean),
+                                "permutation_f1_drop_mean": float(row.permutation_f1_drop_mean),
+                                "rank_shap": float(row.rank_shap),
+                                "rank_permutation": float(row.rank_permutation),
+                            })
+
+                jaccard_path = folder / "jaccard_topk_resumen.csv"
+                if jaccard_path.is_file():
+                    jac = pd.read_csv(jaccard_path)
+                    jac = jac[jac["modelo"] == model]
+                    for row in jac.itertuples(index=False):
+                        agreement_records.append({
+                            "grupo_tareas": group_name,
+                            "selector": selector,
+                            "tarea": task,
+                            "clase_objetivo_ova": target_str,
+                            "modelo": model,
+                            "ventana_optima": best_window,
+                            "k": int(row.k),
+                            "jaccard_mean": float(row.jaccard_mean),
+                            "jaccard_std": float(row.jaccard_std),
+                            "overlap_mean": float(row.overlap_mean),
+                            "union_features_mean": float(row.union_features_mean),
+                        })
+
+    ranks_df = pd.DataFrame(rank_records)
+    agreement_df = pd.DataFrame(agreement_records)
+
+    ranking_cols = [
+        "grupo_tareas", "feature", "evaluaciones", "selectores", "modelos", "tareas",
+        "shap_mean_abs_mean", "permutation_f1_drop_mean",
+        "rank_shap_sum", "rank_shap_mean", "rank_permutation_sum", "rank_permutation_mean",
+        "rank_consenso_mean", "top10_shap", "top10_permutation", "top10_ambos",
+        "top10_shap_pct", "top10_permutation_pct",
+    ]
+    agreement_cols = [
+        "grupo_tareas", "selector", "tarea", "clase_objetivo_ova", "modelo",
+        "ventana_optima", "k", "jaccard_mean", "jaccard_std",
+        "overlap_mean", "union_features_mean",
+    ]
+
+    for group_name in ("fuente", "distancia"):
+        sub_ranks = (
+            ranks_df[ranks_df["grupo_tareas"] == group_name].copy()
+            if not ranks_df.empty
+            else pd.DataFrame()
+        )
+        if sub_ranks.empty:
+            group_ranking = pd.DataFrame(columns=ranking_cols)
+        else:
+            sub_ranks["top10_shap"] = (sub_ranks["rank_shap"] <= 10).astype(int)
+            sub_ranks["top10_permutation"] = (sub_ranks["rank_permutation"] <= 10).astype(int)
+            sub_ranks["top10_ambos"] = (
+                (sub_ranks["rank_shap"] <= 10) & (sub_ranks["rank_permutation"] <= 10)
+            ).astype(int)
+            group_ranking = sub_ranks.groupby("feature", as_index=False).agg(
+                evaluaciones=("modelo", "size"),
+                selectores=("selector", "nunique"),
+                modelos=("modelo", "nunique"),
+                tareas=("task_key", "nunique"),
+                shap_mean_abs_mean=("shap_mean_abs_mean", "mean"),
+                permutation_f1_drop_mean=("permutation_f1_drop_mean", "mean"),
+                rank_shap_sum=("rank_shap", "sum"),
+                rank_shap_mean=("rank_shap", "mean"),
+                rank_permutation_sum=("rank_permutation", "sum"),
+                rank_permutation_mean=("rank_permutation", "mean"),
+                top10_shap=("top10_shap", "sum"),
+                top10_permutation=("top10_permutation", "sum"),
+                top10_ambos=("top10_ambos", "sum"),
+            )
+            group_ranking.insert(0, "grupo_tareas", group_name)
+            group_ranking["rank_consenso_mean"] = (
+                group_ranking["rank_shap_mean"] + group_ranking["rank_permutation_mean"]
+            ) / 2.0
+            group_ranking["top10_shap_pct"] = (
+                100.0 * group_ranking["top10_shap"] / group_ranking["evaluaciones"]
+            )
+            group_ranking["top10_permutation_pct"] = (
+                100.0 * group_ranking["top10_permutation"] / group_ranking["evaluaciones"]
+            )
+            group_ranking = group_ranking[ranking_cols].sort_values(
+                ["rank_consenso_mean", "rank_shap_mean", "rank_permutation_mean"],
+                ascending=True,
+            )
+        group_ranking.to_csv(root / f"ranking_consenso_{group_name}.csv", index=False)
+
+        sub_agreement = (
+            agreement_df[agreement_df["grupo_tareas"] == group_name].copy()
+            if not agreement_df.empty
+            else pd.DataFrame(columns=agreement_cols)
+        )
+        if not sub_agreement.empty:
+            sub_agreement = sub_agreement[agreement_cols].sort_values(
+                ["selector", "tarea", "clase_objetivo_ova", "modelo", "k"]
+            )
+        sub_agreement.to_csv(root / f"acuerdo_shap_permutation_{group_name}.csv", index=False)
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--only-explainability",
+        action="store_true",
+        help="Genera únicamente los archivos separados de explicabilidad (fuente vs. distancia) sin reescribir el reporte.",
+    )
+    parser.add_argument(
+        "--skip-report",
+        action="store_true",
+        help="Omite la actualización de docs/RESUMEN_RESULTADOS_NESTED_CV.md.",
+    )
+    args = parser.parse_args()
+
     root = pipeline.RESULTS_ROOT / "nested_cv"
+    if args.only_explainability:
+        export_separated_explainability(root)
+        print(f"Explicabilidad separada (fuente y distancia) guardada en {root}.", flush=True)
+        return
     metric_frames = []
     expected_models = {"XGBoost", "SVM", "DT", "MLP", "KNN"}
     for selector in SELECTORS:
@@ -224,6 +396,10 @@ def main():
             top_perm, on=["tarea", "clase_objetivo_ova", "feature"]
         )
         consensus.to_csv(root / "ranking_consenso_importancias_modelos.csv", index=False)
+    export_separated_explainability(root)
+    if args.skip_report:
+        print(f"Comparación guardada en {root} (reporte omitido).", flush=True)
+        return
     task_labels = {
         "clasificacion_fuente": "Fuente (DFB vs USPL)",
         "distancia_multiclase": "Distancia multiclase (0, 2, 20, 40 km)",

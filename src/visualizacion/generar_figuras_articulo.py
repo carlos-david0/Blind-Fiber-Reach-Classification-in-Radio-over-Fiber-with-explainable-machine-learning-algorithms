@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import argparse
 import html
+import shutil
 import subprocess
 from pathlib import Path
 
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[2]
-NESTED_ROOT = ROOT / "Data" / "resultados" / "nested_cv"
+NESTED_ROOT = ROOT / "results" / "nested_cv"
 OUT_DIR = ROOT / "paper" / "figs"
 
 WINDOWS = [1024, 4096, 16384, 65536, 131072, 262144, 327680]
 WIN_LABELS = ["1k", "4k", "16k", "65k", "131k", "262k", "328k"]
+CORR_THRESHOLDS = [0.5, 0.6, 0.7, 0.8, 0.9]
+CORR_LABELS = ["0.5", "0.6", "0.7", "0.8", "0.9"]
 
 PHYSICAL_NAMES = {
     "spectral__I_Fundamental frequency": "I Fundamental frequency",
@@ -56,6 +60,8 @@ def task_dir(selector: str, task: str, target: float | str | None, window: int) 
 
 
 def svg_to_pdf_and_png(svg_path: Path, pdf_path: Path, png_preview: Path) -> None:
+    if shutil.which("rsvg-convert") is None:
+        raise FileNotFoundError("Se requiere 'rsvg-convert' en PATH para exportar PDF/PNG.")
     subprocess.run(["rsvg-convert", "-f", "pdf", "-o", str(pdf_path), str(svg_path)], check=True)
     subprocess.run(["rsvg-convert", "-w", "1400", "-o", str(png_preview), str(svg_path)], check=True)
 
@@ -67,15 +73,18 @@ def build_line_chart_svg(
     y_ticks: list[float],
     y_label: str,
     legend_cols: int,
+    x_labels: list[str] | None = None,
+    x_label: str = "Window size (samples)",
     width: float = 420.0,
     height: float = 265.0,
 ) -> str:
+    labels_x = x_labels if x_labels is not None else WIN_LABELS
     ml, mr, mt, mb = 52.0, 14.0, 12.0, 44.0
     pw = width - ml - mr
     ph = height - mt - mb
 
     def x_pos(idx: int) -> float:
-        return ml + (idx / (len(WINDOWS) - 1)) * pw
+        return ml + (idx / max(1, len(labels_x) - 1)) * pw
 
     def y_pos(val: float) -> float:
         return mt + (1.0 - (val - y_min) / (y_max - y_min)) * ph
@@ -98,17 +107,17 @@ def build_line_chart_svg(
     lines.append(f'<line x1="{ml}" y1="{mt}" x2="{ml}" y2="{mt + ph}" stroke="#1f2937" stroke-width="1.1"/>')
     lines.append(f'<line x1="{ml}" y1="{mt + ph}" x2="{ml + pw}" y2="{mt + ph}" stroke="#1f2937" stroke-width="1.1"/>')
 
-    for i, lbl in enumerate(WIN_LABELS):
+    for i, lbl in enumerate(labels_x):
         xp = x_pos(i)
         lines.append(f'<line x1="{xp:.1f}" y1="{mt + ph}" x2="{xp:.1f}" y2="{mt + ph + 4}" stroke="#1f2937" stroke-width="1.0"/>')
         lines.append(
             f'<text x="{xp:.1f}" y="{mt + ph + 15}" text-anchor="middle" '
-            f'font-family="DejaVu Sans, sans-serif" font-size="9.5" fill="#374151">{lbl}</text>'
+            f'font-family="DejaVu Sans, sans-serif" font-size="9.5" fill="#374151">{esc(lbl)}</text>'
         )
 
     lines.append(
         f'<text x="{ml + pw / 2:.1f}" y="{height - 6:.1f}" text-anchor="middle" '
-        f'font-family="DejaVu Sans, sans-serif" font-size="10" font-weight="bold" fill="#1f2937">Window size (samples)</text>'
+        f'font-family="DejaVu Sans, sans-serif" font-size="10" font-weight="bold" fill="#1f2937">{esc(x_label)}</text>'
     )
     mid_y = mt + ph / 2.0
     lines.append(
@@ -303,13 +312,86 @@ def generate_xai_shap_vs_permutation(perf_df: pd.DataFrame) -> Path:
     return pdf_out
 
 
+def generate_correlation_threshold_performance(corr_df: pd.DataFrame) -> Path:
+    piv = corr_df.pivot_table(
+        index="correlation_threshold",
+        columns="modelo",
+        values="f1_macro_mean",
+        aggfunc="mean",
+    )
+    specs = [
+        ("XGBoost", "#0f766e", "", "circle"),
+        ("DT", "#2563eb", "5,3", "square"),
+        ("SVM", "#d97706", "3,2", "triangle"),
+        ("KNN", "#7c3aed", "2,2", "circle"),
+        ("MLP", "#6b7280", "1,2", "square"),
+    ]
+    series = []
+    all_vals: list[float] = []
+    for model_name, color, dash, marker in specs:
+        if model_name not in piv.columns:
+            continue
+        vals = [float(piv.loc[thr, model_name]) for thr in CORR_THRESHOLDS]
+        all_vals.extend(vals)
+        series.append((model_name, vals, color, dash, marker))
+    if not series:
+        raise ValueError("No hay columnas de modelos válidas en correlacion_umbrales_resumen.csv.")
+
+    raw_min = min(all_vals)
+    raw_max = max(all_vals)
+    y_min = max(0.0, round(raw_min - 0.08, 2))
+    y_max = min(1.02, round(raw_max + 0.05, 2))
+    if y_max - y_min < 0.2:
+        y_min = max(0.0, y_max - 0.25)
+    step = (y_max - y_min) / 4.0
+    y_ticks = [round(y_min + i * step, 2) for i in range(5)]
+
+    svg = build_line_chart_svg(
+        series=series,
+        y_min=y_min,
+        y_max=y_max,
+        y_ticks=y_ticks,
+        y_label="Mean inner-CV macro F1-score",
+        legend_cols=2,
+        x_labels=CORR_LABELS,
+        x_label="Correlation threshold (|r|)",
+    )
+    svg_tmp = Path("/tmp/fig_correlation_threshold_performance.svg")
+    svg_tmp.write_text(svg, encoding="utf-8")
+    pdf_out = OUT_DIR / "fig_correlation_threshold_performance.pdf"
+    svg_to_pdf_and_png(svg_tmp, pdf_out, Path("/tmp/fig_correlation_threshold_performance.png"))
+    return pdf_out
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--only-correlation-threshold",
+        action="store_true",
+        help="Genera únicamente fig_correlation_threshold_performance.pdf sin sobrescribir las figuras existentes.",
+    )
+    args = parser.parse_args()
+
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    perf_df = pd.read_csv(NESTED_ROOT / "comparacion_selectores_desempeno.csv")
-    out1 = generate_window_correlation_models(perf_df)
-    out2 = generate_window_correlation_tasks(perf_df)
-    out3 = generate_xai_shap_vs_permutation(perf_df)
-    print(f"Generated:\n  - {out1}\n  - {out2}\n  - {out3}")
+    generated: list[Path] = []
+    if not args.only_correlation_threshold:
+        perf_df = pd.read_csv(NESTED_ROOT / "comparacion_selectores_desempeno.csv")
+        generated.extend([
+            generate_window_correlation_models(perf_df),
+            generate_window_correlation_tasks(perf_df),
+            generate_xai_shap_vs_permutation(perf_df),
+        ])
+
+    corr_summary_path = NESTED_ROOT / "correlacion_umbrales_resumen.csv"
+    if corr_summary_path.is_file():
+        corr_df = pd.read_csv(corr_summary_path)
+        generated.append(generate_correlation_threshold_performance(corr_df))
+    elif args.only_correlation_threshold:
+        raise FileNotFoundError(
+            f"Falta {corr_summary_path}. Ejecuta primero la barrida con --selector correlation ([C-2])."
+        )
+
+    print("Generated:\n" + "\n".join(f"  - {path}" for path in generated))
 
 
 if __name__ == "__main__":

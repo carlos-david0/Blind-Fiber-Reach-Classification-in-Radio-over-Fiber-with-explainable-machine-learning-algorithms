@@ -21,6 +21,8 @@ from entrenamiento import feature_pipeline as pipeline
 
 DEFAULT_WINDOWS = [1024, 4096, 16384, 65536, 131072, 262144, 327680]
 SELECTORS = pipeline.SELECTORS
+TASK_CHOICES = ("clasificacion_fuente", "distancia_multiclase", "distancia_one_vs_all")
+DISTANCE_SOURCE_MODES = ("combined", "per_source", "both")
 N_FOLDS = 5
 XGB_CANDIDATES = 8
 TOP_K_VALUES = [5, 10, 20, 30, 50]
@@ -37,7 +39,13 @@ def append_rows(path: Path, rows: list[dict]) -> None:
     frame.to_csv(path, index=False)
 
 
-def config_for(task: str, window: int, args, target: str | None = None) -> dict:
+def config_for(
+    task: str,
+    window: int,
+    args,
+    target: str | None = None,
+    source: str | None = None,
+) -> dict:
     config = {
         "analysis": task,
         "feature_selector": args.selector,
@@ -64,19 +72,141 @@ def config_for(task: str, window: int, args, target: str | None = None) -> dict:
             pipeline.feature_cache_path(window, args.fs, args.windows_per_capture)
         ),
     }
+    if source is not None:
+        config["known_source"] = source
     if args.selector == "correlation":
         config["correlation_thresholds"] = pipeline.CORRELATION_THRESHOLDS
     return config
 
 
-def make_output_dir(task: str, window: int, args, target: str | None = None) -> Path:
+def make_output_dir(
+    task: str,
+    window: int,
+    args,
+    target: str | None = None,
+    source: str | None = None,
+) -> Path:
     root = pipeline.RESULTS_ROOT / "nested_cv" / f"selector_{args.selector}"
-    root = root / task
+    if source is not None:
+        root = root / "distancia_multiclase_por_fuente" / f"fuente_{source}"
+    else:
+        root = root / task
     if target is not None:
         root = root / f"clase_{target}_vs_resto"
     out = root / f"n{window}_fs{int(args.fs)}_wpc{args.windows_per_capture}"
     out.mkdir(parents=True, exist_ok=True)
     return out
+
+
+def subset_by_source(
+    frame: pd.DataFrame,
+    X: pd.DataFrame,
+    source: str,
+) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
+    mask = frame[pipeline.SOURCE_COL].astype(str) == source
+    if not mask.any():
+        raise ValueError(f"No hay capturas para la fuente '{source}'.")
+    sub_frame = frame.loc[mask].reset_index(drop=True)
+    sub_X = X.loc[mask].reset_index(drop=True)
+    sub_distance_labels = sub_frame[pipeline.DISTANCE_COL].astype(str).to_numpy()
+    return sub_frame, sub_X, sub_distance_labels
+
+
+def extract_correlation_threshold_cv_results(
+    search: GridSearchCV,
+    task_name: str,
+    target: str | None,
+    window: int,
+    fold: int,
+    model_name: str,
+) -> list[dict]:
+    cv_results = search.cv_results_
+    if "param_select__threshold" not in cv_results:
+        return []
+    params_list = cv_results["params"]
+    mean_scores = np.asarray(cv_results["mean_test_score"], dtype=float)
+    std_scores = np.asarray(cv_results["std_test_score"], dtype=float)
+    best_threshold = float(search.best_params_["select__threshold"])
+
+    by_threshold: dict[float, list[int]] = {}
+    for idx, params in enumerate(params_list):
+        threshold = float(params["select__threshold"])
+        by_threshold.setdefault(threshold, []).append(idx)
+
+    rows = []
+    for threshold in sorted(by_threshold):
+        indices = by_threshold[threshold]
+        threshold_means = mean_scores[indices]
+        best_local = int(np.nanargmax(threshold_means))
+        best_idx = indices[best_local]
+        grid_std = (
+            float(np.nanstd(threshold_means, ddof=1))
+            if len(threshold_means) > 1
+            else 0.0
+        )
+        rows.append(
+            {
+                "tarea": task_name,
+                "clase_objetivo_ova": target or "",
+                "window_samples": window,
+                "fold": fold,
+                "modelo": model_name,
+                "correlation_threshold": threshold,
+                "f1_macro_mean": float(mean_scores[best_idx]),
+                "f1_macro_std": float(std_scores[best_idx]),
+                "grid_f1_macro_mean": float(np.nanmean(threshold_means)),
+                "grid_f1_macro_std": grid_std,
+                "n_candidates": len(indices),
+                "is_best_threshold": bool(np.isclose(threshold, best_threshold)),
+                "best_params": json.dumps(params_list[best_idx], sort_keys=True),
+            }
+        )
+    return rows
+
+
+def aggregate_correlation_threshold_results() -> None:
+    corr_root = pipeline.RESULTS_ROOT / "nested_cv" / "selector_correlation"
+    if not corr_root.is_dir():
+        return
+    files = sorted(corr_root.rglob("correlacion_umbrales_cv_results.csv"))
+    if not files:
+        return
+    combined = pd.concat((pd.read_csv(path) for path in files), ignore_index=True)
+    combined["clase_objetivo_ova"] = (
+        combined["clase_objetivo_ova"].fillna("").astype(str)
+    )
+    nested_root = pipeline.RESULTS_ROOT / "nested_cv"
+    combined.to_csv(nested_root / "correlacion_umbrales_cv_results.csv", index=False)
+    summary = (
+        combined.groupby(
+            [
+                "tarea",
+                "clase_objetivo_ova",
+                "window_samples",
+                "modelo",
+                "correlation_threshold",
+            ],
+            as_index=False,
+        )
+        .agg(
+            f1_macro_mean=("f1_macro_mean", "mean"),
+            f1_macro_std=("f1_macro_mean", "std"),
+            inner_f1_macro_std_mean=("f1_macro_std", "mean"),
+            grid_f1_macro_mean=("grid_f1_macro_mean", "mean"),
+            times_selected_best=("is_best_threshold", "sum"),
+            folds=("fold", "nunique"),
+        )
+        .sort_values(
+            [
+                "tarea",
+                "clase_objetivo_ova",
+                "window_samples",
+                "modelo",
+                "correlation_threshold",
+            ]
+        )
+    )
+    summary.to_csv(nested_root / "correlacion_umbrales_resumen.csv", index=False)
 
 
 def verify_or_write_config(out: Path, config: dict) -> None:
@@ -216,16 +346,18 @@ def run_task(
     window: int,
     args,
     target: str | None = None,
+    source: str | None = None,
 ) -> None:
     groups = frame[pipeline.GROUP_COL].astype(str).to_numpy()
-    output_dir = make_output_dir(task_name, window, args, target)
-    verify_or_write_config(output_dir, config_for(task_name, window, args, target))
+    output_dir = make_output_dir(task_name, window, args, target, source=source)
+    verify_or_write_config(output_dir, config_for(task_name, window, args, target, source=source))
     metrics_path = output_dir / "metricas_outer_fold.csv"
     predictions_path = output_dir / "predicciones_outer_fold.csv"
     importance_path = output_dir / "shap_permutation_outer_fold.csv"
     jaccard_path = output_dir / "jaccard_topk_outer_fold.csv"
     checkpoint_path = output_dir / "checkpoint.csv"
     selected_path = output_dir / "features_seleccionadas_outer_fold.csv"
+    corr_thresholds_path = output_dir / "correlacion_umbrales_cv_results.csv"
 
     completed = set()
     if checkpoint_path.is_file():
@@ -322,11 +454,23 @@ def run_task(
                     fold_number,
                 )
 
+            corr_threshold_rows = []
+            if args.selector == "correlation":
+                corr_threshold_rows = extract_correlation_threshold_cv_results(
+                    search,
+                    task_name,
+                    target,
+                    window,
+                    fold_number,
+                    model_name,
+                )
+
             append_rows(metrics_path, [metric_row])
             append_rows(predictions_path, prediction_rows)
             append_rows(importance_path, explain_rows)
             append_rows(jaccard_path, jaccard_rows)
             append_rows(selected_path, selected_rows)
+            append_rows(corr_thresholds_path, corr_threshold_rows)
             append_rows(checkpoint_path, [{"fold": fold_number, "modelo": model_name}])
             completed.add(key)
             print(
@@ -378,6 +522,18 @@ def run_task(
         ).sort_values(["modelo", "rank_mean"]).to_csv(
             output_dir / "features_seleccionadas_resumen.csv", index=False
         )
+    if corr_thresholds_path.is_file():
+        corr_thresholds = pd.read_csv(corr_thresholds_path)
+        corr_thresholds.groupby(["modelo", "correlation_threshold"], as_index=False).agg(
+            f1_macro_mean=("f1_macro_mean", "mean"),
+            f1_macro_std=("f1_macro_mean", "std"),
+            inner_f1_macro_std_mean=("f1_macro_std", "mean"),
+            grid_f1_macro_mean=("grid_f1_macro_mean", "mean"),
+            times_selected_best=("is_best_threshold", "sum"),
+            folds=("fold", "nunique"),
+        ).sort_values(["modelo", "correlation_threshold"]).to_csv(
+            output_dir / "correlacion_umbrales_resumen.csv", index=False
+        )
     print(f"  Resultados guardados: {output_dir}", flush=True)
 
 
@@ -388,10 +544,42 @@ def main() -> None:
     parser.add_argument("--fs", type=float, default=pipeline.DEFAULT_FS_HZ)
     parser.add_argument("--seed", type=int, default=pipeline.SEED)
     parser.add_argument("--selector", choices=["all", *SELECTORS], default="anova")
+    parser.add_argument(
+        "--tasks",
+        type=str,
+        default="all",
+        help="Tareas a ejecutar: 'all' o lista separada por comas de clasificacion_fuente,distancia_multiclase,distancia_one_vs_all.",
+    )
+    parser.add_argument(
+        "--distance-source-mode",
+        choices=DISTANCE_SOURCE_MODES,
+        default="combined",
+        help=(
+            "Escenario para distancia_multiclase: "
+            "'combined' (sin conocer la fuente, flujo actual), "
+            "'per_source' (fuente conocida: DFB y USPL por separado), "
+            "o 'both' (ambos escenarios)."
+        ),
+    )
+    parser.add_argument(
+        "--sources",
+        type=str,
+        default=None,
+        help="Fuentes a evaluar en modo per_source/both (por defecto todas las del manifiesto, p. ej. DFB,USPL).",
+    )
     parser.add_argument("--skip-explainability", action="store_true")
     parser.add_argument("--force-extraction", action="store_true")
     args = parser.parse_args()
     selectors = SELECTORS if args.selector == "all" else (args.selector,)
+    if args.tasks.strip().lower() == "all":
+        selected_tasks = list(TASK_CHOICES)
+    else:
+        selected_tasks = list(dict.fromkeys(value.strip() for value in args.tasks.split(",") if value.strip()))
+        invalid_tasks = [task for task in selected_tasks if task not in TASK_CHOICES]
+        if not selected_tasks or invalid_tasks:
+            parser.error(
+                f"Tareas no válidas: {invalid_tasks}. Opciones: {', '.join(TASK_CHOICES)} o 'all'."
+            )
     windows = list(dict.fromkeys(int(value.strip()) for value in args.windows.split(",")))
     if not windows or any(value < 128 for value in windows):
         parser.error("Cada ventana debe ser al menos 128 muestras.")
@@ -401,6 +589,18 @@ def main() -> None:
     too_large = [window for window in windows if window > max_window]
     if too_large:
         parser.error(f"Ventanas {too_large} exceden el límite de {max_window} muestras.")
+    available_sources = sorted(capture_sizes[pipeline.SOURCE_COL].astype(str).unique())
+    if args.sources is None:
+        selected_sources = available_sources
+    else:
+        source_lookup = {src.upper(): src for src in available_sources}
+        requested = [value.strip() for value in args.sources.split(",") if value.strip()]
+        invalid_sources = [src for src in requested if src.upper() not in source_lookup]
+        if not requested or invalid_sources:
+            parser.error(
+                f"Fuentes no válidas: {invalid_sources}. Disponibles: {', '.join(available_sources)}."
+            )
+        selected_sources = list(dict.fromkeys(source_lookup[src.upper()] for src in requested))
     audit_path = pipeline.RESULTS_ROOT / "auditoria_tamanos_muestras.csv"
     audit_path.parent.mkdir(parents=True, exist_ok=True)
     capture_sizes.to_csv(audit_path, index=False)
@@ -426,42 +626,63 @@ def main() -> None:
         print(f"Ventana {window} muestras; caché {cache_path}", flush=True)
         for selector in selectors:
             args.selector = selector
-            run_task(
-                frame,
-                X,
-                feature_names,
-                frame[pipeline.SOURCE_COL].astype(str).to_numpy(),
-                frame[pipeline.SOURCE_COL].astype(str).to_numpy(),
-                distance_labels,
-                "clasificacion_fuente",
-                window,
-                args,
-            )
-            run_task(
-                frame,
-                X,
-                feature_names,
-                distance_labels,
-                distance_labels,
-                distance_labels,
-                "distancia_multiclase",
-                window,
-                args,
-            )
-            for target in distances:
-                binary_labels = np.where(distance_labels == target, target, f"no_{target}")
+            if "clasificacion_fuente" in selected_tasks:
                 run_task(
                     frame,
                     X,
                     feature_names,
-                    binary_labels,
-                    binary_labels,
+                    frame[pipeline.SOURCE_COL].astype(str).to_numpy(),
+                    frame[pipeline.SOURCE_COL].astype(str).to_numpy(),
                     distance_labels,
-                    "distancia_one_vs_all",
+                    "clasificacion_fuente",
                     window,
                     args,
-                    target=target,
                 )
+            if "distancia_multiclase" in selected_tasks:
+                if args.distance_source_mode in ("combined", "both"):
+                    run_task(
+                        frame,
+                        X,
+                        feature_names,
+                        distance_labels,
+                        distance_labels,
+                        distance_labels,
+                        "distancia_multiclase",
+                        window,
+                        args,
+                    )
+                if args.distance_source_mode in ("per_source", "both"):
+                    for source in selected_sources:
+                        sub_frame, sub_X, sub_distance_labels = subset_by_source(
+                            frame, X, source
+                        )
+                        run_task(
+                            sub_frame,
+                            sub_X,
+                            feature_names,
+                            sub_distance_labels,
+                            sub_distance_labels,
+                            sub_distance_labels,
+                            f"distancia_multiclase_{source}",
+                            window,
+                            args,
+                            source=source,
+                        )
+            if "distancia_one_vs_all" in selected_tasks:
+                for target in distances:
+                    binary_labels = np.where(distance_labels == target, target, f"no_{target}")
+                    run_task(
+                        frame,
+                        X,
+                        feature_names,
+                        binary_labels,
+                        binary_labels,
+                        distance_labels,
+                        "distancia_one_vs_all",
+                        window,
+                        args,
+                        target=target,
+                    )
 
     sweep_config = {
         "tasks": [
@@ -484,9 +705,27 @@ def main() -> None:
         "shap_method": "PermutationExplainer; predict_proba, or decision_function when unavailable",
         "sample_audit_csv": str(audit_path),
     }
-    for selector in selectors:
-        config_path = pipeline.RESULTS_ROOT / "nested_cv" / f"selector_{selector}" / "barrida_config.csv"
-        pipeline.write_config_csv(config_path, sweep_config)
+    if selected_tasks == list(TASK_CHOICES) and args.distance_source_mode in ("combined", "both"):
+        for selector in selectors:
+            config_path = pipeline.RESULTS_ROOT / "nested_cv" / f"selector_{selector}" / "barrida_config.csv"
+            pipeline.write_config_csv(config_path, sweep_config)
+    if "distancia_multiclase" in selected_tasks and args.distance_source_mode in ("per_source", "both"):
+        per_source_config = {
+            **sweep_config,
+            "tasks": [f"distancia_multiclase_{source}" for source in selected_sources],
+            "distance_source_mode": args.distance_source_mode,
+            "known_sources": selected_sources,
+        }
+        for selector in selectors:
+            config_path = (
+                pipeline.RESULTS_ROOT
+                / "nested_cv"
+                / f"selector_{selector}"
+                / "barrida_distancia_por_fuente_config.csv"
+            )
+            pipeline.write_config_csv(config_path, per_source_config)
+    if "correlation" in selectors:
+        aggregate_correlation_threshold_results()
     print(f"Barrido completado para selector(es): {', '.join(selectors)}.", flush=True)
 
 
